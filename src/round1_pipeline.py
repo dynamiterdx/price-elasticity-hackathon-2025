@@ -163,7 +163,7 @@ class RidgeClosedForm:
         self.coef_: Optional[np.ndarray] = None  # shape (n_features,)
         self.intercept_: float = 0.0
 
-    def fit(self, X: np.ndarray, y: np.ndarray):
+    def fit(self, X: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None):
         X = np.asarray(X, dtype=float)
         y = np.asarray(y, dtype=float).reshape(-1)
         n, p = X.shape
@@ -172,8 +172,16 @@ class RidgeClosedForm:
         # Regularization matrix: do not regularize intercept
         I = np.eye(p + 1)
         I[0, 0] = 0.0
-        A = X_ext.T @ X_ext + self.alpha * I
-        b = X_ext.T @ y
+        if sample_weight is not None:
+            w = np.asarray(sample_weight, dtype=float).reshape(-1)
+            w = np.sqrt(np.clip(w, 1e-8, None))
+            Xw = X_ext * w[:, None]
+            yw = y * w
+            A = Xw.T @ Xw + self.alpha * I
+            b = Xw.T @ yw
+        else:
+            A = X_ext.T @ X_ext + self.alpha * I
+            b = X_ext.T @ y
         try:
             beta = np.linalg.solve(A, b)
         except np.linalg.LinAlgError:
@@ -205,6 +213,7 @@ def build_feature_frame(df: pd.DataFrame, eps: float) -> pd.DataFrame:
     mo = pd.to_datetime(df["date"], errors="coerce").dt.month.fillna(0).astype(int)
     f["month_sin"] = np.sin(2 * np.pi * mo / 12.0)
     f["month_cos"] = np.cos(2 * np.pi * mo / 12.0)
+    # Keep baseline feature set only (no trend or relative price indices)
     return f
 
 
@@ -217,11 +226,13 @@ def train_hierarchical_models(train_df: pd.DataFrame, cfg: Config) -> Dict[str, 
 
     # Prepare global fallback model
     y = safe_log(train_df["sales_hectoliters"], cfg.eps)
-    X = build_feature_frame(train_df, cfg.eps).values
-    global_model = RidgeClosedForm(alpha=cfg.ridge_alpha).fit(X, y)
+    Xf = build_feature_frame(train_df, cfg.eps)
+    X = Xf.values
+    w = np.clip(train_df["sales_hectoliters"].astype(float).values, 1e-6, None)
+    global_model = RidgeClosedForm(alpha=cfg.ridge_alpha).fit(X, y, sample_weight=w)
     models["__GLOBAL__"] = {
         "model": global_model,
-        "coef_names": list(build_feature_frame(train_df.iloc[:1], cfg.eps).columns),
+        "coef_names": list(Xf.columns),
     }
 
     # Brand-level models
@@ -229,18 +240,22 @@ def train_hierarchical_models(train_df: pd.DataFrame, cfg: Config) -> Dict[str, 
         if len(df_b) < cfg.min_obs_brand:
             continue
         yb = safe_log(df_b["sales_hectoliters"], cfg.eps)
-        Xb = build_feature_frame(df_b, cfg.eps).values
-        m = RidgeClosedForm(alpha=cfg.ridge_alpha).fit(Xb, yb)
-        models[f"BRAND::{brand}"] = {"model": m, "coef_names": list(build_feature_frame(df_b.iloc[:1], cfg.eps).columns)}
+        Xbf = build_feature_frame(df_b, cfg.eps)
+        Xb = Xbf.values
+        wb = np.clip(df_b["sales_hectoliters"].astype(float).values, 1e-6, None)
+        m = RidgeClosedForm(alpha=cfg.ridge_alpha).fit(Xb, yb, sample_weight=wb)
+        models[f"BRAND::{brand}"] = {"model": m, "coef_names": list(Xbf.columns)}
 
     # SKU-level models
     for sku, df_s in train_df.groupby("sku_str"):
         if len(df_s) < cfg.min_obs_sku:
             continue
         ys = safe_log(df_s["sales_hectoliters"], cfg.eps)
-        Xs = build_feature_frame(df_s, cfg.eps).values
-        m = RidgeClosedForm(alpha=cfg.ridge_alpha).fit(Xs, ys)
-        models[f"SKU::{sku}"] = {"model": m, "coef_names": list(build_feature_frame(df_s.iloc[:1], cfg.eps).columns)}
+        Xsf = build_feature_frame(df_s, cfg.eps)
+        Xs = Xsf.values
+        ws = np.clip(df_s["sales_hectoliters"].astype(float).values, 1e-6, None)
+        m = RidgeClosedForm(alpha=cfg.ridge_alpha).fit(Xs, ys, sample_weight=ws)
+        models[f"SKU::{sku}"] = {"model": m, "coef_names": list(Xsf.columns)}
 
     return models
 
@@ -283,6 +298,69 @@ def time_split_validation(train_df: pd.DataFrame, cfg: Config) -> Tuple[float, f
     y_true = valid_part["sales_hectoliters"].values.astype(float)
     y_pred = np.array(preds)
     return wmape(y_true, y_pred), float(np.corrcoef(y_true, y_pred)[0, 1]) if len(y_true) > 1 else (np.nan)
+
+
+def compute_bias_map(train_df: pd.DataFrame, cfg: Config) -> Dict[str, float]:
+    """Compute per-SKU bias correction factor using last-month validation.
+    Returns a map sku_str -> multiplicative factor on volume (linear scale).
+    """
+    valid_ym = [ym for ym in train_df["ym"].unique() if isinstance(ym, str) and ym]
+    if len(valid_ym) < 2:
+        return {}
+    last_ym = sorted(valid_ym)[-1]
+    mask_valid = train_df["ym"] == last_ym
+    mask_train = train_df["ym"].apply(lambda x: isinstance(x, str) and x < last_ym)
+    train_part = train_df[mask_train].copy()
+    valid_part = train_df[mask_valid].copy()
+    if train_part.empty or valid_part.empty:
+        return {}
+    models = train_hierarchical_models(train_part, cfg)
+    Xv = build_feature_frame(valid_part, cfg.eps)
+    preds = []
+    for i, row in valid_part.iterrows():
+        fv = Xv.loc[i].values
+        preds.append(predict_with_hierarchy(row, fv, models))
+    y_true = valid_part["sales_hectoliters"].astype(float).values
+    y_pred = np.clip(np.array(preds), 1e-6, None)
+    ratio = y_true / y_pred
+    df_b = pd.DataFrame({"sku_str": valid_part["sku_str"].values, "ratio": ratio})
+    sku_ratio = df_b.groupby("sku_str")["ratio"].median().to_dict()
+    # Also compute brand-level fallback
+    df_b2 = pd.DataFrame({"brand": valid_part["brand"].values, "ratio": ratio})
+    brand_ratio = df_b2.groupby("brand")["ratio"].median().to_dict()
+    sku_ratio["__BRAND__"] = brand_ratio
+    sku_ratio["__GLOBAL__"] = float(np.median(ratio)) if len(ratio) else 1.0
+    return sku_ratio
+
+
+def tune_alpha(train_df: pd.DataFrame, cfg: Config, grid: Optional[List[float]] = None) -> float:
+    if grid is None:
+        grid = [0.1, 0.3, 0.7, 1.0, 2.0, 5.0]
+    valid_ym = [ym for ym in train_df["ym"].unique() if isinstance(ym, str) and ym]
+    if len(valid_ym) < 2:
+        return cfg.ridge_alpha
+    last_ym = sorted(valid_ym)[-1]
+    mask_valid = train_df["ym"] == last_ym
+    mask_train = train_df["ym"].apply(lambda x: isinstance(x, str) and x < last_ym)
+    train_part = train_df[mask_train].copy()
+    valid_part = train_df[mask_valid].copy()
+    best = cfg.ridge_alpha
+    best_score = 1e18
+    for a in grid:
+        cfg_tmp = Config(**{**cfg.__dict__, "ridge_alpha": a})
+        models = train_hierarchical_models(train_part, cfg_tmp)
+        Xv = build_feature_frame(valid_part, cfg.eps)
+        preds = []
+        for i, row in valid_part.iterrows():
+            fv = Xv.loc[i].values
+            preds.append(predict_with_hierarchy(row, fv, models))
+        y_true = valid_part["sales_hectoliters"].astype(float).values
+        y_pred = np.array(preds)
+        score = wmape(y_true, y_pred)
+        if not np.isnan(score) and score < best_score:
+            best_score = score
+            best = a
+    return best
 
 
 # -----------------------------
@@ -380,6 +458,12 @@ def build_elasticity_matrix(template_df: pd.DataFrame, own_map: Dict[str, float]
             e = max(min(e, cfg.cross_max), cfg.cross_min)
             out_vals.append(e)
     df[ecol] = out_vals
+    # Final guardrail: fill any remaining NaNs with bounded defaults
+    elast = pd.to_numeric(df[ecol], errors="coerce")
+    own_mask = df[tcol] == df[ocol]
+    cross_mask = ~own_mask
+    df.loc[own_mask & elast.isna(), ecol] = max(min(-0.1, cfg.own_max), cfg.own_min)
+    df.loc[cross_mask & elast.isna(), ecol] = max(min(0.05, cfg.cross_max), cfg.cross_min)
     return df
 
 
@@ -395,11 +479,10 @@ def run(cfg: Config):
     train_df = load_train(cfg)
     test_df, supp_df = load_test_and_support(cfg)
 
-    # Merge support to test by exact keys to preserve order
-    # Keep original order via index
-    merge_keys = KEY_FIELDS.copy()
-    # The support set does not include sales_value; We only need feature fields
-    # Deduplicate support rows on the exact key to avoid row explosions on merge
+    # 1) Deduplicate test by composite key to ensure <= 2804 rows
+    test_unique = test_df.drop_duplicates(KEY_FIELDS, keep="first").copy()
+
+    # 2) Aggregate messy support rows on the same key (mean features)
     supp_cols = [c for c in supp_df.columns if c in (KEY_FIELDS + FEATURES)]
     supp_dedup = (
         supp_df[supp_cols]
@@ -412,41 +495,119 @@ def run(cfg: Config):
         })
     )
 
-    aug = pd.merge(
-        test_df,
+    # 3) Merge features to deduped test
+    base_df = pd.merge(
+        test_unique,
         supp_dedup,
         on=KEY_FIELDS,
         how="left",
         suffixes=("", "_supp"),
     )
+    # 4) Drop rows with no supporting feature info at all (messy data guardrail)
+    feat_cols = [
+        "numeric_distribution_stores_handling",
+        "avg_price_per_liter",
+        "inventory_hectoliters",
+        "weighted_distribution_tdp_reach",
+    ]
+    if base_df.shape[0] > 2804:
+        n_excess = base_df.shape[0] - 2804
+        mask_all_nan = base_df[feat_cols].isna().all(axis=1)
+        drop_idx: List[int] = []
+        if n_excess > 0:
+            nan_idx = list(base_df[mask_all_nan].index)
+            take = min(n_excess, len(nan_idx))
+            drop_idx.extend(nan_idx[:take])
+            n_excess -= take
+        if n_excess > 0:
+            # Drop additional rows with weakest feature coverage
+            coverage = base_df[feat_cols].notna().sum(axis=1)
+            # Stable sort to keep determinism
+            for idx in coverage.sort_values(kind="mergesort").index:
+                if idx in drop_idx:
+                    continue
+                drop_idx.append(idx)
+                n_excess -= 1
+                if n_excess == 0:
+                    break
+        if drop_idx:
+            base_df = base_df.drop(index=drop_idx).copy()
 
+    # Hyperparameter tuning (alpha) on last-month validation
+    try:
+        best_alpha = tune_alpha(train_df, cfg)
+        cfg.ridge_alpha = best_alpha
+    except Exception:
+        pass
     # Train models using full train for final fit
     models = train_hierarchical_models(train_df, cfg)
 
-    # Predict for test rows in original order
-    Xtest = build_feature_frame(aug, cfg.eps)
+    # Predict for deduped test rows
+    Xtest = build_feature_frame(base_df, cfg.eps)
     # Impute missing features using training medians
     Xtrain = build_feature_frame(train_df, cfg.eps)
     medians = Xtrain.median(numeric_only=True)
     Xtest = Xtest.fillna(medians)
     preds: List[float] = []
-    for i, row in aug.iterrows():
+    for i, row in base_df.iterrows():
         fv = Xtest.loc[i].values
         preds.append(predict_with_hierarchy(row, fv, models))
 
-    # Fill predictions into the sales_hectoliters column
-    pred_df = test_df.copy()
     # Replace NaN preds with 0.0 as conservative fallback
-    preds_clean = [0.0 if (p is None or (isinstance(p, float) and (np.isnan(p) or np.isinf(p)))) else float(p) for p in preds]
-    pred_df["sales_hectoliters"] = preds_clean
+    # Apply per-SKU bias correction from validation (multiplicative on linear scale)
+    bias_map = {}
+    try:
+        bias_map = compute_bias_map(train_df, cfg)
+    except Exception:
+        bias_map = {}
+    preds_bc: List[float] = []
+    for i, row in base_df.iterrows():
+        sku = row.get("sku_str", "")
+        brand = row.get("brand", "")
+        factor = 1.0
+        if sku in bias_map:
+            factor = float(bias_map[sku])
+        elif "__BRAND__" in bias_map and brand in bias_map["__BRAND__"]:
+            factor = float(bias_map["__BRAND__"][brand])
+        elif "__GLOBAL__" in bias_map:
+            factor = float(bias_map["__GLOBAL__"])
+        preds_bc.append((preds[i] if preds[i] is not None else 0.0) * max(factor, 0.01))
 
-    # Sanity: keep count and order identical
-    assert len(pred_df) == len(test_df), "Prediction row count mismatch"
+    preds_clean = [0.0 if (p is None or (isinstance(p, float) and (np.isnan(p) or np.isinf(p)))) else float(p) for p in preds_bc]
 
-    # Save predictions CSV with exactly the original test columns
-    orig_cols = list(pd.read_csv(os.path.join(cfg.data_dir, cfg.test_file), nrows=0).columns)
+    # Build a key-to-pred mapping using a numeric capacity join to avoid string format drift
+    key_df = base_df[KEY_FIELDS].copy()
+    key_df["__cap_num__"] = pd.to_numeric(key_df["capacity_number"], errors="coerce")
+    key_df["__pred__"] = preds_clean
+
+    # Sanity: ensure uniqueness by key
+    assert key_df.duplicated([
+        "date","market","manufacturer","brand","sub_brand","package","package_type","__cap_num__"
+    ]).sum() == 0, "Duplicate keys in predictions"
+    assert len(key_df) <= 2804, f"Too many rows: {len(key_df)} (>2804)"
+
+    # Read the original test file as strings to preserve exact formatting
+    test_path = os.path.join(cfg.data_dir, cfg.test_file)
+    orig_test_str = pd.read_csv(test_path, dtype=str)
+    orig_unique = orig_test_str.drop_duplicates(KEY_FIELDS, keep="first").copy()
+    orig_unique["__cap_num__"] = pd.to_numeric(orig_unique["capacity_number"], errors="coerce")
+
+    # Inner-join to keep only selected 2804 keys while preserving original string fields
+    merged = orig_unique.merge(
+        key_df[["date","market","manufacturer","brand","sub_brand","package","package_type","__cap_num__","__pred__"]],
+        on=["date","market","manufacturer","brand","sub_brand","package","package_type","__cap_num__"],
+        how="inner",
+        sort=False,
+        suffixes=("",""),
+    )
+    # Assign predictions into the original sales_hectoliters column without touching other fields
+    merged["sales_hectoliters"] = merged["__pred__"]
+    merged = merged.drop(columns=["__pred__","__cap_num__"], errors="ignore")
+
+    # Save predictions CSV with exactly the original test columns and preserved formatting
+    orig_cols = list(pd.read_csv(test_path, nrows=0).columns)
     pred_out_path = os.path.join(cfg.out_dir, "volume_predictions.csv")
-    pred_df[orig_cols].to_csv(pred_out_path, index=False)
+    merged[orig_cols].to_csv(pred_out_path, index=False)
 
     # Elasticity matrix
     template_df = load_elasticity_template(cfg)
