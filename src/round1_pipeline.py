@@ -323,14 +323,29 @@ def compute_bias_map(train_df: pd.DataFrame, cfg: Config) -> Dict[str, float]:
     y_true = valid_part["sales_hectoliters"].astype(float).values
     y_pred = np.clip(np.array(preds), 1e-6, None)
     ratio = y_true / y_pred
-    df_b = pd.DataFrame({"sku_str": valid_part["sku_str"].values, "ratio": ratio})
-    sku_ratio = df_b.groupby("sku_str")["ratio"].median().to_dict()
-    # Also compute brand-level fallback
-    df_b2 = pd.DataFrame({"brand": valid_part["brand"].values, "ratio": ratio})
-    brand_ratio = df_b2.groupby("brand")["ratio"].median().to_dict()
-    sku_ratio["__BRAND__"] = brand_ratio
-    sku_ratio["__GLOBAL__"] = float(np.median(ratio)) if len(ratio) else 1.0
-    return sku_ratio
+    # Compute per-SKU ratios and shrink to brand/global for stability
+    df_b = pd.DataFrame({
+        "sku_str": valid_part["sku_str"].values,
+        "brand": valid_part["brand"].values,
+        "ratio": ratio,
+    })
+    sku_stats = df_b.groupby("sku_str").agg(ratio=("ratio","median"), n=("ratio","size")).reset_index()
+    brand_stats = df_b.groupby("brand").agg(ratio=("ratio","median")).reset_index()
+    brand_map = brand_stats.set_index("brand")["ratio"].to_dict()
+    global_ratio = float(np.median(ratio)) if len(ratio) else 1.0
+    lam = 3.0
+    out: Dict[str, float] = {}
+    for _, r in sku_stats.iterrows():
+        sku = r["sku_str"]
+        r_sku = float(r["ratio"]) if not pd.isna(r["ratio"]) else 1.0
+        n = int(r["n"]) if not pd.isna(r["n"]) else 0
+        brand = df_b.loc[df_b["sku_str"] == sku, "brand"].iloc[0] if (df_b["sku_str"] == sku).any() else None
+        r_brand = float(brand_map.get(brand, global_ratio))
+        w = n / (n + lam)
+        out[sku] = max(0.1, min(10.0, w * r_sku + (1 - w) * r_brand))
+    out["__BRAND__"] = brand_map
+    out["__GLOBAL__"] = global_ratio
+    return out
 
 
 def tune_alpha(train_df: pd.DataFrame, cfg: Config, grid: Optional[List[float]] = None) -> float:

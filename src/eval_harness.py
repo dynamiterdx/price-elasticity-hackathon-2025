@@ -180,6 +180,105 @@ def decile_wmape(df_val: pd.DataFrame, y_pred: np.ndarray) -> pd.DataFrame:
     return grp
 
 
+def _wls(P: np.ndarray, y: np.ndarray, w: Optional[np.ndarray]) -> np.ndarray:
+    # Weighted least squares with intercept column
+    n = P.shape[0]
+    X = np.column_stack([np.ones(n), P])
+    if w is None:
+        A = X.T @ X
+        b = X.T @ y
+    else:
+        W = np.sqrt(np.clip(w.reshape(-1, 1), 1e-8, None))
+        Xw = W * X
+        yw = W.reshape(-1) * y
+        A = Xw.T @ Xw
+        b = Xw.T @ yw
+    try:
+        beta = np.linalg.solve(A, b)
+    except np.linalg.LinAlgError:
+        beta = np.linalg.pinv(A) @ b
+    return beta
+
+
+def _predict_wls(P: np.ndarray, beta: np.ndarray) -> np.ndarray:
+    n = P.shape[0]
+    X = np.column_stack([np.ones(n), P])
+    return X @ beta
+
+
+def _months_sorted(df: pd.DataFrame) -> List[str]:
+    yms = [y for y in sorted(df["ym"].dropna().astype(str).unique()) if y]
+    return yms
+
+
+def _oof_stack_ridge_lgbm(train_df: pd.DataFrame, feature_flags: Dict[str, bool]) -> Dict:
+    """Rolling monthly OOF for hierarchical ridge + LightGBM on baseline features."""
+    try:
+        import lightgbm as lgb
+    except Exception as e:
+        raise RuntimeError("LightGBM not installed") from e
+
+    eps = 1e-6
+    months = _months_sorted(train_df)
+    if len(months) < 3:
+        raise RuntimeError("Not enough months for OOF stacking")
+
+    oof_idx: List[int] = []
+    oof_ridge: List[float] = []
+    oof_lgbm: List[float] = []
+    y_true: List[float] = []
+    w_true: List[float] = []
+
+    # Precompute features and medians once; fill consistently
+    F_all, feat_list = build_features(train_df, feature_flags.get("trend", False), feature_flags.get("relprice", False))
+    med_all = F_all.median(numeric_only=True)
+    F_all = F_all.fillna(med_all)
+
+    params = dict(objective="regression", learning_rate=0.05, num_leaves=64, feature_fraction=0.8, bagging_fraction=0.8, bagging_freq=1, min_data_in_leaf=20, verbose=-1)
+
+    for m in months[1:]:
+        tr_mask = train_df["ym"] < m
+        te_mask = train_df["ym"] == m
+        tr = train_df[tr_mask]
+        te = train_df[te_mask]
+        if tr.empty or te.empty:
+            continue
+        # Ridge on tr
+        models = fit_hierarchical_ridge(tr, alpha=1.0, use_weights=True, feature_flags=feature_flags, med=med_all)
+        for i, r in te.iterrows():
+            oof_idx.append(i)
+            oof_ridge.append(float(predict_with_hierarchy(r, models, feature_flags, med=med_all)))
+            y_true.append(float(r["sales_hectoliters"]))
+            w_true.append(float(max(eps, r["sales_hectoliters"])))
+        # LightGBM on tr
+        X_tr = F_all.loc[tr.index].values
+        y_tr = np.log(np.clip(tr["sales_hectoliters"].astype(float).values, eps, None))
+        w_tr = np.clip(tr["sales_hectoliters"].astype(float).values, eps, None)
+        X_te = F_all.loc[te.index].values
+        dtrain = lgb.Dataset(X_tr, label=y_tr, weight=w_tr)
+        booster = lgb.train(params, dtrain, num_boost_round=800)
+        pred_te_lin = np.exp(booster.predict(X_te))
+        oof_lgbm.extend(pred_te_lin.tolist())
+
+    # Fit meta on OOF
+    P = np.column_stack([np.array(oof_ridge), np.array(oof_lgbm)])
+    y_arr = np.array(y_true)
+    w_arr = np.array(w_true)
+    beta = _wls(P, y_arr, w_arr)
+
+    # Fit full models for validation scoring
+    models_full = fit_hierarchical_ridge(train_df, alpha=1.0, use_weights=True, feature_flags=feature_flags, med=med_all)
+    dtrain_full = lgb.Dataset(F_all.values, label=np.log(np.clip(train_df["sales_hectoliters"].astype(float).values, eps, None)), weight=np.clip(train_df["sales_hectoliters"].astype(float).values, eps, None))
+    booster_full = lgb.train(params, dtrain_full, num_boost_round=800)
+
+    return {
+        "beta": beta,
+        "models_full": models_full,
+        "booster_full": booster_full,
+        "feat_median": med_all,
+    }
+
+
 def run_harness(n_valid_months: int = 1) -> Dict:
     cfg = BaseConfig()
     train_df = load_train(cfg)
@@ -218,6 +317,29 @@ def run_harness(n_valid_months: int = 1) -> Dict:
     step_rel_only = eval_step(True, False, True, "+relprice_only")
     step_rel_trend = eval_step(True, True, True, "+relprice+trend")
 
+    # Stacked ridge + LightGBM on baseline features
+    try:
+        stack = _oof_stack_ridge_lgbm(tr, {"trend": False, "relprice": False})
+        F_va, _ = build_features(va, False, False)
+        F_va = F_va.fillna(stack["feat_median"]).values
+        # Ridge preds on validation
+        ridge_va = np.array([predict_with_hierarchy(r, stack["models_full"], {"trend": False, "relprice": False}, med=stack["feat_median"]) for _, r in va.iterrows()]).reshape(-1, 1)
+        # LGBM preds on validation
+        lgbm_va = np.exp(stack["booster_full"].predict(F_va)).reshape(-1, 1)
+        P_va = np.hstack([ridge_va, lgbm_va])
+        y_pred_va = _predict_wls(P_va, stack["beta"]) 
+        y_true_va = va["sales_hectoliters"].astype(float).values
+        step_stack = {
+            "name": "+stack_ridge_lgbm",
+            "wmape": wmape(y_true_va, y_pred_va),
+            "adj_r2": adj_r2(y_true_va, y_pred_va, P_va.shape[1]+1),
+            "per_sku": per_group_wmape(va, y_pred_va, "sku_str").reset_index().to_dict("records"),
+            "per_segment": per_group_wmape(va.assign(segment=va["market"].astype(str) + "|" + va["package_type"].astype(str)), y_pred_va, "segment").reset_index().to_dict("records"),
+            "deciles": decile_wmape(va, y_pred_va).reset_index().to_dict("records"),
+        }
+    except Exception as e:
+        step_stack = {"name": "+stack_ridge_lgbm", "wmape": np.nan, "adj_r2": np.nan, "error": str(e), "per_sku": [], "per_segment": [], "deciles": []}
+
     out = {
         "split": {
             "n_valid_months": n_valid_months,
@@ -226,7 +348,7 @@ def run_harness(n_valid_months: int = 1) -> Dict:
             "train_months": int(tr["ym"].nunique()),
             "valid_months": int(va["ym"].nunique()),
         },
-        "results": [baseline, step_weights, step_rel_only, step_rel_trend],
+        "results": [baseline, step_weights, step_rel_only, step_rel_trend, step_stack],
     }
     return out
 

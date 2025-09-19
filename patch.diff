@@ -1,0 +1,40 @@
+*** Begin Patch
+*** Update File: src/round1_pipeline.py
+@@
+ def compute_bias_map(train_df: pd.DataFrame, cfg: Config) -> Dict[str, float]:
+@@
+-    models = train_hierarchical_models(train_part, cfg)
++    models = train_hierarchical_models(train_part, cfg)
+@@
+-    df_b = pd.DataFrame({"sku_str": valid_part["sku_str"].values, "ratio": ratio})
+-    sku_ratio = df_b.groupby("sku_str")["ratio"].median().to_dict()
+-    # Also compute brand-level fallback
+-    df_b2 = pd.DataFrame({"brand": valid_part["brand"].values, "ratio": ratio})
+-    brand_ratio = df_b2.groupby("brand")["ratio"].median().to_dict()
+-    sku_ratio["__BRAND__"] = brand_ratio
+-    sku_ratio["__GLOBAL__"] = float(np.median(ratio)) if len(ratio) else 1.0
+-    return sku_ratio
++    # Per-SKU ratio with reliability shrinkage to brand/global
++    df_b = pd.DataFrame({
++        "sku_str": valid_part["sku_str"].values,
++        "brand": valid_part["brand"].values,
++        "ratio": ratio,
++    })
++    sku_stats = df_b.groupby("sku_str").agg(ratio=("ratio","median"), n=("ratio","size")).reset_index()
++    brand_stats = df_b.groupby("brand").agg(ratio=("ratio","median"), n=("ratio","size")).reset_index()
++    brand_map = brand_stats.set_index("brand")["ratio"].to_dict()
++    global_ratio = float(np.median(ratio)) if len(ratio) else 1.0
++    lam = 3.0  # shrinkage strength
++    out: Dict[str, float] = {}
++    for _, row in sku_stats.iterrows():
++        sku = row["sku_str"]
++        r = float(row["ratio"]) if not pd.isna(row["ratio"]) else 1.0
++        n = int(row["n"]) if not pd.isna(row["n"]) else 0
++        brand = df_b[df_b["sku_str"] == sku]["brand"].iloc[0] if (df_b["sku_str"] == sku).any() else None
++        b_ratio = float(brand_map.get(brand, global_ratio))
++        w = n / (n + lam)
++        out[sku] = max(0.1, min(10.0, w * r + (1 - w) * b_ratio))
++    out["__BRAND__"] = brand_map
++    out["__GLOBAL__"] = global_ratio
++    return out
+*** End Patch
