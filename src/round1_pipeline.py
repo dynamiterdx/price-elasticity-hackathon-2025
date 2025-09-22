@@ -69,7 +69,7 @@ def parse_date_to_month(s: str) -> Optional[str]:
 
 
 def make_sku_str(row: pd.Series) -> str:
-    # Format capacity with one decimal to match template e.g., 330.0
+    # Format capacity with one decimal to match template
     try:
         cap = float(row.get("capacity_number", np.nan))
     except Exception:
@@ -169,7 +169,7 @@ class RidgeClosedForm:
         n, p = X.shape
         # Add intercept column
         X_ext = np.hstack([np.ones((n, 1)), X])
-        # Regularization matrix: do not regularize intercept
+        # Regularization matrix: does not regularize intercept
         I = np.eye(p + 1)
         I[0, 0] = 0.0
         A = X_ext.T @ X_ext + self.alpha * I
@@ -398,8 +398,8 @@ def run(cfg: Config):
     # Merge support to test by exact keys to preserve order
     # Keep original order via index
     merge_keys = KEY_FIELDS.copy()
-    # The support set does not include sales_value; We only need feature fields
-    # Deduplicate support rows on the exact key to avoid row explosions on merge
+    # The support set does not include sales_value; only need feature fields
+    # Deduplicating support rows on the exact key to avoid row explosions on merge
     supp_cols = [c for c in supp_df.columns if c in (KEY_FIELDS + FEATURES)]
     supp_dedup = (
         supp_df[supp_cols]
