@@ -11,6 +11,10 @@ from round1_pipeline import (
     load_train,
     add_derived_columns,
     RidgeClosedForm,
+    train_hierarchical_models,
+    build_feature_frame,
+    tune_level_alphas,
+    predict_with_hierarchy as predict_with_hierarchy_live,
 )
 
 
@@ -279,7 +283,7 @@ def _oof_stack_ridge_lgbm(train_df: pd.DataFrame, feature_flags: Dict[str, bool]
     }
 
 
-def run_harness(n_valid_months: int = 1) -> Dict:
+def run_harness(n_valid_months: int = 1, skip_stack: bool = False) -> Dict:
     cfg = BaseConfig()
     train_df = load_train(cfg)
     # Basic data checks
@@ -314,31 +318,68 @@ def run_harness(n_valid_months: int = 1) -> Dict:
 
     baseline = eval_step(False, False, False, "baseline_ridge")
     step_weights = eval_step(True, False, False, "+weights")
+
+    # Evaluate per-level alpha tuning (tuned on train only, scored on validation)
+    try:
+        cfg0 = BaseConfig()
+        # Ensure derived columns present
+        if "ym" not in tr.columns:
+            tr2 = add_derived_columns(tr)
+        else:
+            tr2 = tr.copy()
+        if "ym" not in va.columns:
+            va2 = add_derived_columns(va)
+        else:
+            va2 = va.copy()
+        a_sku, a_brand, a_glob, _ = tune_level_alphas(tr2, cfg0)
+        cfg_per = BaseConfig()
+        cfg_per.alpha_sku = a_sku
+        cfg_per.alpha_brand = a_brand
+        cfg_per.alpha_global = a_glob
+        models_per = train_hierarchical_models(tr2, cfg_per)
+        F_va = build_feature_frame(va2, cfg_per.eps)
+        yhat_per = [predict_with_hierarchy_live(r, F_va.loc[idx].values, models_per) for idx, r in va2.iterrows()]
+        y_true_per = va2["sales_hectoliters"].astype(float).values
+        feats_va = build_feature_frame(va2, cfg_per.eps)
+        p_per = feats_va.shape[1]
+        perlevel = {
+            "name": "+per_level_alpha",
+            "wmape": wmape(y_true_per, np.array(yhat_per)),
+            "adj_r2": adj_r2(y_true_per, np.array(yhat_per), p_per),
+            "per_sku": per_group_wmape(va2, np.array(yhat_per), "sku_str").reset_index().to_dict("records"),
+            "per_segment": per_group_wmape(va2.assign(segment=va2["market"].astype(str) + "|" + va2["package_type"].astype(str)), np.array(yhat_per), "segment").reset_index().to_dict("records"),
+            "deciles": decile_wmape(va2, np.array(yhat_per)).reset_index().to_dict("records"),
+        }
+    except Exception as e:
+        perlevel = {"name": "+per_level_alpha", "wmape": np.nan, "adj_r2": np.nan, "error": str(e), "per_sku": [], "per_segment": [], "deciles": []}
     step_rel_only = eval_step(True, False, True, "+relprice_only")
     step_rel_trend = eval_step(True, True, True, "+relprice+trend")
 
     # Stacked ridge + LightGBM on baseline features
-    try:
-        stack = _oof_stack_ridge_lgbm(tr, {"trend": False, "relprice": False})
-        F_va, _ = build_features(va, False, False)
-        F_va = F_va.fillna(stack["feat_median"]).values
-        # Ridge preds on validation
-        ridge_va = np.array([predict_with_hierarchy(r, stack["models_full"], {"trend": False, "relprice": False}, med=stack["feat_median"]) for _, r in va.iterrows()]).reshape(-1, 1)
-        # LGBM preds on validation
-        lgbm_va = np.exp(stack["booster_full"].predict(F_va)).reshape(-1, 1)
-        P_va = np.hstack([ridge_va, lgbm_va])
-        y_pred_va = _predict_wls(P_va, stack["beta"]) 
-        y_true_va = va["sales_hectoliters"].astype(float).values
-        step_stack = {
-            "name": "+stack_ridge_lgbm",
-            "wmape": wmape(y_true_va, y_pred_va),
-            "adj_r2": adj_r2(y_true_va, y_pred_va, P_va.shape[1]+1),
-            "per_sku": per_group_wmape(va, y_pred_va, "sku_str").reset_index().to_dict("records"),
-            "per_segment": per_group_wmape(va.assign(segment=va["market"].astype(str) + "|" + va["package_type"].astype(str)), y_pred_va, "segment").reset_index().to_dict("records"),
-            "deciles": decile_wmape(va, y_pred_va).reset_index().to_dict("records"),
-        }
-    except Exception as e:
-        step_stack = {"name": "+stack_ridge_lgbm", "wmape": np.nan, "adj_r2": np.nan, "error": str(e), "per_sku": [], "per_segment": [], "deciles": []}
+    if not skip_stack:
+        try:
+            stack = _oof_stack_ridge_lgbm(tr, {"trend": False, "relprice": False})
+            F_va, _ = build_features(va, False, False)
+            F_va = F_va.fillna(stack["feat_median"]).values
+            # Ridge preds on validation
+            ridge_va = np.array([predict_with_hierarchy(r, stack["models_full"], {"trend": False, "relprice": False}, med=stack["feat_median"]) for _, r in va.iterrows()]).reshape(-1, 1)
+            # LGBM preds on validation
+            lgbm_va = np.exp(stack["booster_full"].predict(F_va)).reshape(-1, 1)
+            P_va = np.hstack([ridge_va, lgbm_va])
+            y_pred_va = _predict_wls(P_va, stack["beta"]) 
+            y_true_va = va["sales_hectoliters"].astype(float).values
+            step_stack = {
+                "name": "+stack_ridge_lgbm",
+                "wmape": wmape(y_true_va, y_pred_va),
+                "adj_r2": adj_r2(y_true_va, y_pred_va, P_va.shape[1]+1),
+                "per_sku": per_group_wmape(va, y_pred_va, "sku_str").reset_index().to_dict("records"),
+                "per_segment": per_group_wmape(va.assign(segment=va["market"].astype(str) + "|" + va["package_type"].astype(str)), y_pred_va, "segment").reset_index().to_dict("records"),
+                "deciles": decile_wmape(va, y_pred_va).reset_index().to_dict("records"),
+            }
+        except Exception as e:
+            step_stack = {"name": "+stack_ridge_lgbm", "wmape": np.nan, "adj_r2": np.nan, "error": str(e), "per_sku": [], "per_segment": [], "deciles": []}
+    else:
+        step_stack = {"name": "+stack_ridge_lgbm", "wmape": np.nan, "adj_r2": np.nan, "error": "skipped", "per_sku": [], "per_segment": [], "deciles": []}
 
     out = {
         "split": {
@@ -348,7 +389,7 @@ def run_harness(n_valid_months: int = 1) -> Dict:
             "train_months": int(tr["ym"].nunique()),
             "valid_months": int(va["ym"].nunique()),
         },
-        "results": [baseline, step_weights, step_rel_only, step_rel_trend, step_stack],
+        "results": [baseline, step_weights, perlevel, step_rel_only, step_rel_trend, step_stack],
     }
     return out
 
@@ -385,8 +426,13 @@ def write_report(res: Dict, out_path: str):
 
 
 if __name__ == "__main__":
+    import sys
     cfg = BaseConfig()
-    res = run_harness(n_valid_months=1)
+    # Simple CLI: key=value
+    args = {k: v for k, v in (arg.split("=", 1) for arg in sys.argv[1:] if "=" in arg)}
+    n_valid = int(args.get("n_valid_months", 1))
+    skip_stack = args.get("skip_stack", "0") in ("1", "true", "True")
+    res = run_harness(n_valid_months=n_valid, skip_stack=skip_stack)
     os.makedirs(cfg.out_dir, exist_ok=True)
     write_report(res, os.path.join(cfg.out_dir, "qa_report.md"))
     print(res)

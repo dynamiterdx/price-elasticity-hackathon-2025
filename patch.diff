@@ -1,40 +1,85 @@
 *** Begin Patch
 *** Update File: src/round1_pipeline.py
 @@
- def compute_bias_map(train_df: pd.DataFrame, cfg: Config) -> Dict[str, float]:
+ def build_feature_frame(df: pd.DataFrame, eps: float) -> pd.DataFrame:
+     f = pd.DataFrame(index=df.index)
+     f["log_price"] = safe_log(df["avg_price_per_liter"], eps)
+     f["log_nd"] = safe_log1p(df["numeric_distribution_stores_handling"])
+     f["log_wd"] = safe_log1p(df["weighted_distribution_tdp_reach"])
+     f["log_inv"] = safe_log1p(df["inventory_hectoliters"])
+     # Add simple seasonality via month number scaled
+     mo = pd.to_datetime(df["date"], errors="coerce").dt.month.fillna(0).astype(int)
+     f["month_sin"] = np.sin(2 * np.pi * mo / 12.0)
+     f["month_cos"] = np.cos(2 * np.pi * mo / 12.0)
++    # Optional lag features (if present)
++    if "sales_lag1" in df.columns:
++        f["log_sales_lag1"] = safe_log1p(df["sales_lag1"])
++    if "nd_lag1" in df.columns:
++        f["log_nd_lag1"] = safe_log1p(df["nd_lag1"])
++    if "wd_lag1" in df.columns:
++        f["log_wd_lag1"] = safe_log1p(df["wd_lag1"])
++    if "sales_roll3" in df.columns:
++        f["log_sales_roll3"] = safe_log1p(df["sales_roll3"])
+     return f
 @@
--    models = train_hierarchical_models(train_part, cfg)
-+    models = train_hierarchical_models(train_part, cfg)
+-    # Brand-level models
+-    for brand, df_b in train_df.groupby("brand"):
++    # Brand-level models (alpha tuned on last brand-month)
++    for brand, df_b in train_df.groupby("brand"):
+         if len(df_b) < cfg.min_obs_brand:
+             continue
+-        yb = safe_log(df_b["sales_hectoliters"], cfg.eps)
+-        Xbf = build_feature_frame(df_b, cfg.eps)
+-        Xb = Xbf.values
+-        wb = np.clip(df_b["sales_hectoliters"].astype(float).values, 1e-6, None)
+-        m = RidgeClosedForm(alpha=cfg.ridge_alpha).fit(Xb, yb, sample_weight=wb)
+-        models[f"BRAND::{brand}"] = {"model": m, "coef_names": list(Xbf.columns)}
++        bym = [ym for ym in sorted(df_b["ym"].astype(str).unique()) if ym]
++        best_alpha = cfg.ridge_alpha
++        if len(bym) >= 2:
++            last_b = bym[-1]
++            tr_b = df_b[df_b["ym"] < last_b]
++            va_b = df_b[df_b["ym"] == last_b]
++            if not tr_b.empty and not va_b.empty:
++                Xtr = build_feature_frame(tr_b, cfg.eps)
++                Xva = build_feature_frame(va_b, cfg.eps)
++                ytr = safe_log(tr_b["sales_hectoliters"], cfg.eps)
++                yva_true = va_b["sales_hectoliters"].astype(float).values
++                wtr = np.clip(tr_b["sales_hectoliters"].astype(float).values, 1e-6, None)
++                for a in [0.3, 0.7, 1.0, 2.0]:
++                    mb = RidgeClosedForm(alpha=a).fit(Xtr.values, ytr.values, sample_weight=wtr)
++                    yva_pred = np.exp(mb.predict(Xva.values))
++                    wm = wmape(yva_true, yva_pred)
++                    if not np.isnan(wm) and wm < (np.inf if 'best_wm' not in locals() else best_wm):
++                        best_wm = wm
++                        best_alpha = a
++        yb = safe_log(df_b["sales_hectoliters"], cfg.eps)
++        Xbf = build_feature_frame(df_b, cfg.eps)
++        Xb = Xbf.values
++        wb = np.clip(df_b["sales_hectoliters"].astype(float).values, 1e-6, None)
++        m = RidgeClosedForm(alpha=best_alpha).fit(Xb, yb, sample_weight=wb)
++        models[f"BRAND::{brand}"] = {"model": m, "coef_names": list(Xbf.columns)}
 @@
--    df_b = pd.DataFrame({"sku_str": valid_part["sku_str"].values, "ratio": ratio})
--    sku_ratio = df_b.groupby("sku_str")["ratio"].median().to_dict()
--    # Also compute brand-level fallback
--    df_b2 = pd.DataFrame({"brand": valid_part["brand"].values, "ratio": ratio})
--    brand_ratio = df_b2.groupby("brand")["ratio"].median().to_dict()
--    sku_ratio["__BRAND__"] = brand_ratio
--    sku_ratio["__GLOBAL__"] = float(np.median(ratio)) if len(ratio) else 1.0
--    return sku_ratio
-+    # Per-SKU ratio with reliability shrinkage to brand/global
-+    df_b = pd.DataFrame({
-+        "sku_str": valid_part["sku_str"].values,
-+        "brand": valid_part["brand"].values,
-+        "ratio": ratio,
-+    })
-+    sku_stats = df_b.groupby("sku_str").agg(ratio=("ratio","median"), n=("ratio","size")).reset_index()
-+    brand_stats = df_b.groupby("brand").agg(ratio=("ratio","median"), n=("ratio","size")).reset_index()
-+    brand_map = brand_stats.set_index("brand")["ratio"].to_dict()
-+    global_ratio = float(np.median(ratio)) if len(ratio) else 1.0
-+    lam = 3.0  # shrinkage strength
-+    out: Dict[str, float] = {}
-+    for _, row in sku_stats.iterrows():
-+        sku = row["sku_str"]
-+        r = float(row["ratio"]) if not pd.isna(row["ratio"]) else 1.0
-+        n = int(row["n"]) if not pd.isna(row["n"]) else 0
-+        brand = df_b[df_b["sku_str"] == sku]["brand"].iloc[0] if (df_b["sku_str"] == sku).any() else None
-+        b_ratio = float(brand_map.get(brand, global_ratio))
-+        w = n / (n + lam)
-+        out[sku] = max(0.1, min(10.0, w * r + (1 - w) * b_ratio))
-+    out["__BRAND__"] = brand_map
-+    out["__GLOBAL__"] = global_ratio
-+    return out
+-    # 3) Merge features to deduped test
++    # 3) Merge features to deduped test
+     base_df = pd.merge(
+         test_unique,
+         supp_dedup,
+         on=KEY_FIELDS,
+         how="left",
+         suffixes=("", "_supp"),
+     )
++    # 3b) Add strictly past-only lag features from training to both train and base
++    train_df = train_df.sort_values(["sku_str", "ym"]).copy()
++    train_df["sales_lag1"] = train_df.groupby("sku_str")["sales_hectoliters"].shift(1)
++    train_df["nd_lag1"] = train_df.groupby("sku_str")["numeric_distribution_stores_handling"].shift(1)
++    train_df["wd_lag1"] = train_df.groupby("sku_str")["weighted_distribution_tdp_reach"].shift(1)
++    train_df["sales_roll3"] = train_df.groupby("sku_str")["sales_hectoliters"].shift(1).rolling(3, min_periods=1).mean().reset_index(level=0, drop=True)
++    last_lags = (
++        train_df.groupby("sku_str").tail(1)[["sku_str","sales_lag1","nd_lag1","wd_lag1","sales_roll3"]]
++    )
++    base_df = base_df.merge(last_lags, on="sku_str", how="left")
+@@
+-    Xtrain = build_feature_frame(train_df, cfg.eps)
++    Xtrain = build_feature_frame(train_df, cfg.eps)
 *** End Patch

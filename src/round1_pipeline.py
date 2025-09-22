@@ -23,7 +23,11 @@ class Config:
     elasticity_template_file: str = "sku_elasticity_matrix.csv"
 
     # Modeling hyperparameters
-    ridge_alpha: float = 1.0
+    ridge_alpha: float = 1.0  # legacy single alpha (kept for backward compatibility)
+    # Per-level alphas (when None, fall back to ridge_alpha)
+    alpha_sku: Optional[float] = None
+    alpha_brand: Optional[float] = None
+    alpha_global: Optional[float] = None
     min_obs_sku: int = 6
     min_obs_brand: int = 20
 
@@ -229,7 +233,8 @@ def train_hierarchical_models(train_df: pd.DataFrame, cfg: Config) -> Dict[str, 
     Xf = build_feature_frame(train_df, cfg.eps)
     X = Xf.values
     w = np.clip(train_df["sales_hectoliters"].astype(float).values, 1e-6, None)
-    global_model = RidgeClosedForm(alpha=cfg.ridge_alpha).fit(X, y, sample_weight=w)
+    a_global = float(cfg.alpha_global) if cfg.alpha_global is not None else float(cfg.ridge_alpha)
+    global_model = RidgeClosedForm(alpha=a_global).fit(X, y, sample_weight=w)
     models["__GLOBAL__"] = {
         "model": global_model,
         "coef_names": list(Xf.columns),
@@ -243,7 +248,8 @@ def train_hierarchical_models(train_df: pd.DataFrame, cfg: Config) -> Dict[str, 
         Xbf = build_feature_frame(df_b, cfg.eps)
         Xb = Xbf.values
         wb = np.clip(df_b["sales_hectoliters"].astype(float).values, 1e-6, None)
-        m = RidgeClosedForm(alpha=cfg.ridge_alpha).fit(Xb, yb, sample_weight=wb)
+        a_brand = float(cfg.alpha_brand) if cfg.alpha_brand is not None else float(cfg.ridge_alpha)
+        m = RidgeClosedForm(alpha=a_brand).fit(Xb, yb, sample_weight=wb)
         models[f"BRAND::{brand}"] = {"model": m, "coef_names": list(Xbf.columns)}
 
     # SKU-level models
@@ -254,7 +260,8 @@ def train_hierarchical_models(train_df: pd.DataFrame, cfg: Config) -> Dict[str, 
         Xsf = build_feature_frame(df_s, cfg.eps)
         Xs = Xsf.values
         ws = np.clip(df_s["sales_hectoliters"].astype(float).values, 1e-6, None)
-        m = RidgeClosedForm(alpha=cfg.ridge_alpha).fit(Xs, ys, sample_weight=ws)
+        a_sku = float(cfg.alpha_sku) if cfg.alpha_sku is not None else float(cfg.ridge_alpha)
+        m = RidgeClosedForm(alpha=a_sku).fit(Xs, ys, sample_weight=ws)
         models[f"SKU::{sku}"] = {"model": m, "coef_names": list(Xsf.columns)}
 
     return models
@@ -298,6 +305,72 @@ def time_split_validation(train_df: pd.DataFrame, cfg: Config) -> Tuple[float, f
     y_true = valid_part["sales_hectoliters"].values.astype(float)
     y_pred = np.array(preds)
     return wmape(y_true, y_pred), float(np.corrcoef(y_true, y_pred)[0, 1]) if len(y_true) > 1 else (np.nan)
+
+
+def _adj_r2(y_true: np.ndarray, y_pred: np.ndarray, p: int) -> float:
+    n = len(y_true)
+    if n <= p + 1:
+        return np.nan
+    ss_res = float(np.sum((y_true - y_pred) ** 2))
+    ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2)) + 1e-12
+    r2 = 1.0 - ss_res / ss_tot
+    return float(1.0 - ((1.0 - r2) * (n - 1)) / max(1, (n - p - 1)))
+
+
+def tune_level_alphas(train_df: pd.DataFrame, cfg: Config) -> Tuple[float, float, float, Dict[str, float]]:
+    """Tune separate alphas for SKU, brand, and global levels using last-month validation inside train.
+    Returns (alpha_sku, alpha_brand, alpha_global, metrics_dict).
+    Primary objective: minimize wMAPE; tie-break with higher adj R^2.
+    """
+    valid_ym = [ym for ym in train_df["ym"].unique() if isinstance(ym, str) and ym]
+    if len(valid_ym) < 2:
+        a = float(cfg.ridge_alpha)
+        return a, a, a, {"wmape": np.nan, "adj_r2": np.nan}
+    last_ym = sorted(valid_ym)[-1]
+    mask_valid = train_df["ym"] == last_ym
+    mask_train = train_df["ym"].apply(lambda x: isinstance(x, str) and x < last_ym)
+    tr = train_df[mask_train].copy()
+    va = train_df[mask_valid].copy()
+    if tr.empty or va.empty:
+        a = float(cfg.ridge_alpha)
+        return a, a, a, {"wmape": np.nan, "adj_r2": np.nan}
+
+    # Prepare features and weights
+    Fv = build_feature_frame(va, cfg.eps)
+    p = Fv.shape[1]
+
+    # Expanded grids per level
+    grid_sku = [0.05, 0.08, 0.1, 0.2, 0.5, 1.0]
+    grid_brand = [0.3, 0.5, 0.7, 1.0, 2.0, 5.0]
+    grid_global = [0.5, 1.0, 2.0, 5.0, 10.0, 20.0]
+
+    best = (float(cfg.ridge_alpha), float(cfg.ridge_alpha), float(cfg.ridge_alpha))
+    best_wmape = 1e18
+    best_adj = -1e18
+
+    # Iterate combinations (<= 216 combos)
+    for a_sku in grid_sku:
+        for a_brand in grid_brand:
+            for a_glob in grid_global:
+                cfg_tmp = Config(**{**cfg.__dict__, "alpha_sku": a_sku, "alpha_brand": a_brand, "alpha_global": a_glob})
+                models = train_hierarchical_models(tr, cfg_tmp)
+                preds = []
+                for i, row in va.iterrows():
+                    fv = Fv.loc[i].values
+                    preds.append(predict_with_hierarchy(row, fv, models))
+                y_true = va["sales_hectoliters"].astype(float).values
+                y_pred = np.array(preds)
+                s = wmape(y_true, y_pred)
+                adj = _adj_r2(y_true, y_pred, p)
+                if np.isnan(s):
+                    continue
+                # Primary: wMAPE strictly smaller; tie-breaker: higher adj R^2
+                if (s + 1e-9) < best_wmape or (abs(s - best_wmape) <= 1e-9 and adj > best_adj):
+                    best_wmape = s
+                    best_adj = adj
+                    best = (float(a_sku), float(a_brand), float(a_glob))
+
+    return best[0], best[1], best[2], {"wmape": float(best_wmape if best_wmape < 1e18 else np.nan), "adj_r2": float(best_adj if best_adj > -1e17 else np.nan)}
 
 
 def compute_bias_map(train_df: pd.DataFrame, cfg: Config) -> Dict[str, float]:
@@ -393,7 +466,8 @@ def extract_own_elasticities(train_df: pd.DataFrame, cfg: Config) -> Dict[str, f
             continue
         y = safe_log(df_s["sales_hectoliters"], cfg.eps)
         Xf = build_feature_frame(df_s, cfg.eps)
-        m = RidgeClosedForm(alpha=cfg.ridge_alpha).fit(Xf.values, y.values)
+        a_sku = float(cfg.alpha_sku) if cfg.alpha_sku is not None else float(cfg.ridge_alpha)
+        m = RidgeClosedForm(alpha=a_sku).fit(Xf.values, y.values)
         # Coef order matches Xf columns
         coef_map = dict(zip(Xf.columns.tolist(), m.coef_.tolist()))
         e = float(coef_map.get("log_price", 0.0))
@@ -548,12 +622,17 @@ def run(cfg: Config):
         if drop_idx:
             base_df = base_df.drop(index=drop_idx).copy()
 
-    # Hyperparameter tuning (alpha) on last-month validation
+    # Hyperparameter tuning: per-level alphas using last-month validation
     try:
-        best_alpha = tune_alpha(train_df, cfg)
-        cfg.ridge_alpha = best_alpha
+        a_sku, a_brand, a_glob, met = tune_level_alphas(train_df, cfg)
+        cfg.alpha_sku, cfg.alpha_brand, cfg.alpha_global = a_sku, a_brand, a_glob
     except Exception:
-        pass
+        # Fallback to legacy single alpha tuning
+        try:
+            best_alpha = tune_alpha(train_df, cfg)
+            cfg.ridge_alpha = best_alpha
+        except Exception:
+            pass
     # Train models using full train for final fit
     models = train_hierarchical_models(train_df, cfg)
 
